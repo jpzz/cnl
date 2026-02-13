@@ -110,7 +110,8 @@ func (l *logComponent) Name() string { return "log" }
 func (l *logComponent) Init(c *cfg.Config) error {
 	logOpts := log.LogOpts{
 		Level:         log.InfoLevel,
-		EnableConsole: true,
+		EnableConsole: c.GetBoolDefault("log.console", true),
+		EnableColor:   c.GetBoolDefault("log.color", true),
 	}
 
 	// Helper to parse level string
@@ -136,8 +137,12 @@ func (l *logComponent) Init(c *cfg.Config) error {
 			var opts log.StreamOpts
 			if s.Bind("", &opts) {
 				// Manually handle level if it's a string in config
-				if levelStr := s.GetString("level"); levelStr != "" && opts.Level == 0 {
-					opts.Level = parseLevel(levelStr, log.InfoLevel)
+				if levelStr := s.GetString("level"); levelStr != "" {
+					opts.Level = parseLevel(levelStr, logOpts.Level)
+				}
+				// 兼容 file 和 path 字段
+				if opts.File == "" {
+					opts.File = s.GetString("path")
 				}
 				logOpts.Streams = append(logOpts.Streams, opts)
 			}
@@ -150,17 +155,20 @@ func (l *logComponent) Init(c *cfg.Config) error {
 			logOpts.Level = parseLevel(levelStr, log.InfoLevel)
 		}
 
-		logOpts.LogFile = c.GetString("log.file")
+		// 兼容 log.file 和 log.path
+		logOpts.LogFile = c.GetStringDefault("log.path", c.GetString("log.file"))
 		logOpts.EnableCaller = c.GetBool("log.caller")
 		logOpts.Async = c.GetBool("log.async")
 		logOpts.MaxSize = int64(c.GetInt("log.max_size"))
 		logOpts.MaxBackups = c.GetInt("log.max_backups")
+		logOpts.MaxQueueSize = c.GetInt("log.max_queue_size")
 	} else {
 		// 即使有多流配置，全局开关依然有效
 		logOpts.EnableCaller = c.GetBool("log.caller")
 		logOpts.Async = c.GetBool("log.async")
+		logOpts.MaxQueueSize = c.GetInt("log.max_queue_size")
 		if levelStr := c.GetString("log.level"); levelStr != "" {
-			logOpts.Level = parseLevel(levelStr, log.InfoLevel)
+			logOpts.Level = parseLevel(levelStr, logOpts.Level)
 		}
 	}
 

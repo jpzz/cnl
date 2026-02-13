@@ -165,6 +165,68 @@ app.name = TestApp
 	}
 }
 
+func TestLogInitialization(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "cor_log_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	// 1. 测试 log.path 兼容性
+	confFile := filepath.Join(tmpDir, "test_path.cfg")
+	logFile := filepath.Join(tmpDir, "path_test.log")
+	confContent := `
+[log]
+    path = ` + strings.ReplaceAll(logFile, "\\", "/") + `
+    console = false
+`
+	if err := os.WriteFile(confFile, []byte(confContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Init(confFile); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	Info("test log path message")
+	Close()
+
+	if _, err := os.Stat(logFile); os.IsNotExist(err) {
+		t.Error("Log file using 'path' key not created")
+	} else {
+		content, _ := os.ReadFile(logFile)
+		if !strings.Contains(string(content), "test log path message") {
+			t.Error("Log file content incorrect")
+		}
+	}
+
+	// 2. 测试 log.streams 中 path 的兼容性
+	confFileMulti := filepath.Join(tmpDir, "test_multi_path.cfg")
+	logFileMulti := filepath.Join(tmpDir, "multi_path_test.log")
+	confContentMulti := `
+[[log.streams]]
+    type = file
+    path = ` + strings.ReplaceAll(logFileMulti, "\\", "/") + `
+`
+	if err := os.WriteFile(confFileMulti, []byte(confContentMulti), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Init(confFileMulti); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	Info("test multi log path message")
+	Close()
+
+	if _, err := os.Stat(logFileMulti); os.IsNotExist(err) {
+		t.Error("Log file using 'path' in streams not created")
+	} else {
+		content, _ := os.ReadFile(logFileMulti)
+		if !strings.Contains(string(content), "test multi log path message") {
+			t.Error("Multi log file content incorrect")
+		}
+	}
+}
+
 func contains(s, substr string) bool {
 	return strings.Contains(s, substr)
 }

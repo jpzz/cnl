@@ -366,3 +366,71 @@ func BenchmarkLogger_LevelCheck(b *testing.B) {
 		logger.Debug("this should be filtered fast")
 	}
 }
+
+func TestLogger_MultiStreamComplex(t *testing.T) {
+	tmpDir, _ := os.MkdirTemp("", "log_multi_complex")
+	defer os.RemoveAll(tmpDir)
+
+	file1 := filepath.Join(tmpDir, "stream1.log")
+	file2 := filepath.Join(tmpDir, "stream2.log")
+
+	logger, _ := NewLogger(LogOpts{
+		Streams: []StreamOpts{
+			{Type: "file", File: file1, Level: InfoLevel},
+			{Type: "file", File: file2, Level: ErrorLevel},
+		},
+	})
+	defer logger.Close()
+
+	logger.Info("info to stream1 only")
+	logger.Error("error to both streams")
+
+	c1, _ := os.ReadFile(file1)
+	c2, _ := os.ReadFile(file2)
+
+	if !strings.Contains(string(c1), "info to stream1 only") || !strings.Contains(string(c1), "error to both streams") {
+		t.Error("stream1 missing messages")
+	}
+	if strings.Contains(string(c2), "info to stream1 only") || !strings.Contains(string(c2), "error to both streams") {
+		t.Error("stream2 messages incorrect")
+	}
+}
+
+func BenchmarkLogger_WithFields_Complex(b *testing.B) {
+	tmpDir, _ := os.MkdirTemp("", "bench_fields")
+	defer os.RemoveAll(tmpDir)
+	logFile := filepath.Join(tmpDir, "bench.log")
+	logger, _ := NewLogger(LogOpts{
+		Level:   InfoLevel,
+		LogFile: logFile,
+	})
+	defer logger.Close()
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		logger.WithFields(Fields{
+			"str": "abc",
+			"int": 123,
+			"bool": true,
+			"float": 1.23,
+		}).Info("msg")
+	}
+}
+
+func BenchmarkLogger_AsyncQueueFull(b *testing.B) {
+	tmpDir, _ := os.MkdirTemp("", "bench_async_full")
+	defer os.RemoveAll(tmpDir)
+	logFile := filepath.Join(tmpDir, "async.log")
+	// 使用较小的队列来模拟写满
+	logger, _ := NewLogger(LogOpts{
+		Level:   InfoLevel,
+		LogFile: logFile,
+		Async:   true,
+	})
+	defer logger.Close()
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		logger.Info("bench msg")
+	}
+}

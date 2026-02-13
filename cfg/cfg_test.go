@@ -246,8 +246,8 @@ func TestConfig_Defaults(t *testing.T) {
 	if c.GetBoolDefault("missing", true) != true {
 		t.Error("GetBoolDefault failed")
 	}
-	if c.GetDurationWithDefault("missing", time.Hour) != time.Hour {
-		t.Error("GetDurationWithDefault failed")
+	if c.GetDurationDefault("missing", time.Hour) != time.Hour {
+		t.Error("GetDurationDefault failed")
 	}
 }
 
@@ -314,6 +314,106 @@ func TestConfig_SaveLoad(t *testing.T) {
 
 	if c2.GetString("app.name") != "test" || c2.GetInt("server.port") != 80 {
 		t.Error("Save/Load cycle failed")
+	}
+}
+
+func TestConfig_NestedBind(t *testing.T) {
+	type ServerConfig struct {
+		Host string `cfg:"host"`
+		Port int    `cfg:"port"`
+	}
+	type AppConfig struct {
+		Name   string       `cfg:"name"`
+		Server ServerConfig `cfg:"server"`
+	}
+
+	conf := `
+name = MyApp
+[server]
+    host = 127.0.0.1
+    port = 8080
+`
+	c := NewConfig()
+	c.ParseBytes([]byte(conf))
+
+	var app AppConfig
+	if !c.Bind("", &app) {
+		t.Fatal("Failed to bind nested struct")
+	}
+
+	if app.Name != "MyApp" || app.Server.Host != "127.0.0.1" || app.Server.Port != 8080 {
+		t.Errorf("Nested bind results incorrect: %+v", app)
+	}
+}
+
+func TestConfig_AdaptiveIndentation(t *testing.T) {
+	tests := []struct {
+		name    string
+		conf    string
+		key     string
+		wantVal int
+	}{
+		{"2 spaces", "[sec]\n  key = 1", "sec.key", 1},
+		{"4 spaces", "[sec]\n    key = 2", "sec.key", 2},
+		{"Tabs", "[sec]\n\tkey = 3", "sec.key", 3},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := NewConfig()
+			if err := c.ParseBytes([]byte(tt.conf)); err != nil {
+				t.Fatal(err)
+			}
+			if c.GetInt(tt.key) != tt.wantVal {
+				t.Errorf("Expected %d, got %d", tt.wantVal, c.GetInt(tt.key))
+			}
+		})
+	}
+}
+
+func BenchmarkConfig_GetDotted(b *testing.B) {
+	c := NewConfig()
+	c.Set("server.pool.max_open", 100)
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			_ = c.GetInt("server.pool.max_open")
+		}
+	})
+}
+
+func BenchmarkConfig_ExpandEnv(b *testing.B) {
+	os.Setenv("BENCH_VAR", "some_value")
+	c := NewConfig()
+	c.Set("key_no_env", "just_a_string")
+	c.Set("key_with_env", "prefix_${BENCH_VAR}_suffix")
+
+	b.Run("NoEnv", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			_ = c.GetString("key_no_env")
+		}
+	})
+
+	b.Run("WithEnv", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			_ = c.GetString("key_with_env")
+		}
+	})
+}
+
+func BenchmarkConfig_Bind(b *testing.B) {
+	type Config struct {
+		Name string `cfg:"name"`
+		Port int    `cfg:"port"`
+	}
+	c := NewConfig()
+	c.Set("name", "bench")
+	c.Set("port", 80)
+	var cfg Config
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		c.Bind("", &cfg)
 	}
 }
 

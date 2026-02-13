@@ -22,24 +22,35 @@ func expandEnv(s string) string {
 	})
 }
 
-/*
-* get the count of tab
- */
+// getTabCount returns the indentation level of the string.
+// It adaptively detects if the indentation is based on 2 spaces, 4 spaces, or tabs.
 func getTabCount(s string) (int, error) {
 	if len(s) == 0 {
 		return -1, fmt.Errorf("empty string")
 	}
 
-	count := 0
+	spaces := 0
+	tabs := 0
 	for _, r := range s {
 		if r == ' ' {
-			count++
+			spaces++
 		} else if r == '\t' {
-			count += 4 // Assume 1 tab = 4 spaces for consistency
+			tabs++
 		} else {
 			break
 		}
 	}
 
-	return count / 4, nil
+	if tabs > 0 {
+		return tabs, nil
+	}
+	
+	// Adaptive space detection: assume 2 or 4 spaces per level
+	if spaces >= 4 {
+		return spaces / 4, nil
+	} else if spaces >= 2 {
+		return spaces / 2, nil
+	}
+	
+	return 0, nil
 }

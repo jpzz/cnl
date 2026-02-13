@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,9 +34,20 @@ type LogOpts struct {
 	EnableCaller  bool
 	LogFile       string
 	EnableConsole bool
-	Async         bool  // 是否开启异步写入
-	MaxSize       int64 // 单个日志文件最大大小（单位：MB）
-	MaxBackups    int   // 最大保留旧日志文件数
+	Async         bool          // 是否开启异步写入
+	MaxSize       int64         // 单个日志文件最大大小（单位：MB）
+	MaxBackups    int           // 最大保留旧日志文件数
+	MaxQueueSize  int           // 异步模式下活动缓冲区最大字节数 (OOM 保护)
+	Streams       []StreamOpts  // 多输出流配置
+}
+
+type StreamOpts struct {
+	Type       string // "file", "console"
+	Level      Level
+	File       string
+	MaxSize    int64
+	MaxBackups int
+	Color      bool
 }
 
 // Buffer pool instead of strings.Builder pool for direct writing
@@ -130,50 +142,40 @@ func (r *rotator) Close() error {
 
 // 简化的线程安全写入器
 type safeWriter struct {
-	mu     sync.Mutex
-	w      io.Writer
-	async  bool
-	active *buffer        // 当前活动缓冲区
-	free   *buffer        // 备用缓冲区
-	cond   *sync.Cond     // 用于通知 worker
-	closed atomic.Bool
-	wg     sync.WaitGroup
+	mu           sync.Mutex
+	w            io.Writer
+	async        bool
+	active       *buffer        // 当前活动缓冲区
+	free         *buffer        // 备用缓冲区
+	cond         *sync.Cond     // 用于通知 worker
+	closed       atomic.Bool
+	wg           sync.WaitGroup
+	maxQueueSize int // 最大缓冲区大小 (字节)
 }
 
-func (sw *safeWriter) writeBuffer(buf *buffer) (int, error) {
+func (sw *safeWriter) Write(p []byte) (int, error) {
 	if sw.closed.Load() {
 		return 0, io.ErrClosedPipe
 	}
-
 	if !sw.async {
-		// 同步模式
-		defer sw.releaseBuffer(buf)
 		sw.mu.Lock()
-		n, err := sw.w.Write(*buf)
-		sw.mu.Unlock()
-		return n, err
+		defer sw.mu.Unlock()
+		return sw.w.Write(p)
 	}
-
-	// 异步模式：将数据拷贝到活动缓冲区
 	sw.mu.Lock()
-	*sw.active = append(*sw.active, *buf...)
-	sw.releaseBuffer(buf) // 释放临时 buffer 到池
-
-	// 如果活动缓冲区达到一定大小，通知 worker 交换
+	for sw.maxQueueSize > 0 && len(*sw.active) > sw.maxQueueSize && !sw.closed.Load() {
+		sw.cond.Wait()
+	}
+	if sw.closed.Load() {
+		sw.mu.Unlock()
+		return 0, io.ErrClosedPipe
+	}
+	*sw.active = append(*sw.active, p...)
 	if len(*sw.active) > 32*1024 {
-		sw.cond.Signal()
+		sw.cond.Broadcast()
 	}
 	sw.mu.Unlock()
-
-	return len(*buf), nil
-}
-
-func (sw *safeWriter) releaseBuffer(buf *buffer) {
-	if buf == nil {
-		return
-	}
-	*buf = (*buf)[:0]
-	bufferPool.Put(buf)
+	return len(p), nil
 }
 
 func (sw *safeWriter) startWorker() {
@@ -187,6 +189,7 @@ func (sw *safeWriter) startWorker() {
 				sw.cond.Wait()
 			}
 
+			// 如果已关闭且活动缓冲区为空，退出
 			if len(*sw.active) == 0 && sw.closed.Load() {
 				sw.mu.Unlock()
 				return
@@ -194,6 +197,7 @@ func (sw *safeWriter) startWorker() {
 
 			// 交换缓冲区
 			sw.active, sw.free = sw.free, sw.active
+			sw.cond.Broadcast() // 通知生产者，现在有空间了
 			sw.mu.Unlock()
 
 			// 批量写入
@@ -206,12 +210,18 @@ func (sw *safeWriter) startWorker() {
 }
 
 type Logger struct {
-	out    *safeWriter
-	level  atomic.Int32
-	color  bool
-	caller bool
-	closer io.Closer // 用于关闭文件
-	fields Fields    // 结构化日志字段
+	streams []*stream
+	level   atomic.Int32
+	color   bool
+	caller  bool
+	closer  io.Closer // 用于关闭所有流
+	fields  Fields    // 结构化日志字段
+	opts    LogOpts   // 记录当前的配置
+}
+
+type stream struct {
+	sw    *safeWriter
+	level Level
 }
 
 // 预定义的颜色和标签
@@ -277,9 +287,9 @@ func mustNewLogger(opts LogOpts) *Logger {
 		// 回退到最简单的配置
 		sw := &safeWriter{w: os.Stderr}
 		l := &Logger{
-			out:    sw,
-			color:  false,
-			caller: false,
+			streams: []*stream{{sw: sw, level: opts.Level}},
+			color:   false,
+			caller:  false,
 		}
 		l.level.Store(int32(opts.Level))
 		return l
@@ -287,108 +297,193 @@ func mustNewLogger(opts LogOpts) *Logger {
 	return logger
 }
 
+type handler struct {
+	w     io.Writer
+	level Level
+}
+
 func NewLogger(opts LogOpts) (*Logger, error) {
 	if opts.Level == 0 {
 		opts.Level = InfoLevel
 	}
 
-	var writer io.Writer
-	var closer io.Closer
-
-	if opts.LogFile != "" {
-		// 默认配置
-		if opts.MaxSize == 0 {
-			opts.MaxSize = 100 // 默认 100MB
-		}
-		if opts.MaxBackups == 0 {
-			opts.MaxBackups = 5 // 默认保留 5 个
-		}
-
-		// 创建目录
-		if dir := filepath.Dir(opts.LogFile); dir != "." {
-			if err := os.MkdirAll(dir, 0755); err != nil {
-				return nil, fmt.Errorf("create log dir: %w", err)
-			}
-		}
-
-		// 初始化 rotator
-		file, err := os.OpenFile(opts.LogFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-		if err != nil {
-			return nil, fmt.Errorf("open log file: %w", err)
-		}
-		fi, err := file.Stat()
-		if err != nil {
-			file.Close()
-			return nil, fmt.Errorf("stat log file: %w", err)
-		}
-
-		r := &rotator{
-			filename:   opts.LogFile,
-			maxSize:    opts.MaxSize * 1024 * 1024,
-			maxBackups: opts.MaxBackups,
-			file:       file,
-			size:       fi.Size(),
-		}
-		closer = r
-		writer = r
-
-		if opts.EnableConsole {
-			writer = io.MultiWriter(r, os.Stdout)
-		}
-	} else {
-		writer = os.Stdout
-	}
-
-	sw := &safeWriter{
-		w:     writer,
-		async: opts.Async,
-	}
-	if opts.Async {
-		sw.cond = sync.NewCond(&sw.mu)
-		b1 := make(buffer, 0, 64*1024)
-		b2 := make(buffer, 0, 64*1024)
-		sw.active = &b1
-		sw.free = &b2
-		sw.startWorker()
-
-		// 启动一个定时器，防止缓冲区长时间不满导致日志延迟
-		go func() {
-			ticker := time.NewTicker(500 * time.Millisecond)
-			defer ticker.Stop()
-			for range ticker.C {
-				if sw.closed.Load() {
-					return
-				}
-				sw.mu.Lock()
-				if len(*sw.active) > 0 {
-					sw.cond.Signal()
-				}
-				sw.mu.Unlock()
-			}
-		}()
+	if opts.Async && opts.MaxQueueSize <= 0 {
+		opts.MaxQueueSize = 10 * 1024 * 1024 // 默认 10MB 缓冲区
 	}
 
 	l := &Logger{
-		out:    sw,
 		color:  opts.EnableColor,
 		caller: opts.EnableCaller,
-		closer: closer,
+		opts:   opts,
 	}
 	l.level.Store(int32(opts.Level))
+
+	// Backward compatibility: handle LogFile/EnableConsole
+	if opts.LogFile != "" || opts.EnableConsole {
+		if opts.LogFile != "" {
+			found := false
+			for _, s := range opts.Streams {
+				if s.Type == "file" && s.File == opts.LogFile {
+					found = true
+					break
+				}
+			}
+			if !found {
+				opts.Streams = append(opts.Streams, StreamOpts{
+					Type:       "file",
+					File:       opts.LogFile,
+					Level:      opts.Level,
+					MaxSize:    opts.MaxSize,
+					MaxBackups: opts.MaxBackups,
+				})
+			}
+		}
+		if opts.EnableConsole {
+			found := false
+			for _, s := range opts.Streams {
+				if s.Type == "console" {
+					found = true
+					break
+				}
+			}
+			if !found {
+				opts.Streams = append(opts.Streams, StreamOpts{
+					Type:  "console",
+					Level: opts.Level,
+					Color: opts.EnableColor,
+				})
+			}
+		}
+	}
+
+	var closers []io.Closer
+	for _, s := range opts.Streams {
+		var w io.Writer
+		if s.Type == "file" && s.File != "" {
+			cleanPath := filepath.Clean(s.File)
+			absPath, _ := filepath.Abs(cleanPath)
+			s.File = absPath
+			_ = os.MkdirAll(filepath.Dir(s.File), 0755)
+
+			r, err := newRotator(s.File, s.MaxSize, s.MaxBackups)
+			if err == nil {
+				w = r
+				closers = append(closers, r)
+			}
+		} else if s.Type == "console" {
+			w = os.Stdout
+		}
+
+		if w != nil {
+			if s.Level == 0 {
+				s.Level = opts.Level
+			}
+			sw := &safeWriter{
+				w:            w,
+				async:        opts.Async,
+				maxQueueSize: opts.MaxQueueSize,
+			}
+			if opts.Async {
+				sw.cond = sync.NewCond(&sw.mu)
+				b1 := make(buffer, 0, 64*1024)
+				b2 := make(buffer, 0, 64*1024)
+				sw.active = &b1
+				sw.free = &b2
+				sw.startWorker()
+
+				// 定时刷新
+				go func(s *safeWriter) {
+					ticker := time.NewTicker(500 * time.Millisecond)
+					defer ticker.Stop()
+					for range ticker.C {
+						if s.closed.Load() {
+							return
+						}
+						s.mu.Lock()
+						if len(*s.active) > 0 {
+							s.cond.Broadcast()
+						}
+						s.mu.Unlock()
+					}
+				}(sw)
+			}
+			l.streams = append(l.streams, &stream{sw: sw, level: s.Level})
+		}
+	}
+
+	if len(l.streams) == 0 {
+		// 默认输出到控制台
+		sw := &safeWriter{w: os.Stdout, async: opts.Async, maxQueueSize: opts.MaxQueueSize}
+		if opts.Async {
+			sw.cond = sync.NewCond(&sw.mu)
+			b1 := make(buffer, 0, 64*1024)
+			b2 := make(buffer, 0, 64*1024)
+			sw.active = &b1
+			sw.free = &b2
+			sw.startWorker()
+		}
+		l.streams = append(l.streams, &stream{sw: sw, level: opts.Level})
+	}
+
+	l.closer = &multiCloser{closers}
 	return l, nil
 }
 
-func (l *Logger) Close() error {
-	if l.out != nil {
-		if l.out.closed.Swap(true) {
-			return nil
-		}
+type multiCloser struct {
+	closers []io.Closer
+}
 
-		if l.out.async {
-			l.out.mu.Lock()
-			l.out.cond.Broadcast() // 唤醒 worker 处理最后的数据
-			l.out.mu.Unlock()
-			l.out.wg.Wait() // 等待所有异步任务完成
+func (m *multiCloser) Close() error {
+	var errs []string
+	for _, c := range m.closers {
+		if err := c.Close(); err != nil {
+			errs = append(errs, err.Error())
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("closer errors: %s", strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+func newRotator(filename string, maxSizeMB int64, maxBackups int) (*rotator, error) {
+	if maxSizeMB <= 0 {
+		maxSizeMB = 100 // 默认 100MB
+	}
+	if maxBackups <= 0 {
+		maxBackups = 10 // 默认保留 10 个备份
+	}
+	file, err := os.OpenFile(filename, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+
+	return &rotator{
+		filename:   filename,
+		maxSize:    maxSizeMB * 1024 * 1024,
+		maxBackups: maxBackups,
+		file:       file,
+		size:       fi.Size(),
+	}, nil
+}
+
+func (l *Logger) Close() error {
+	for _, s := range l.streams {
+		if s.sw != nil {
+			if s.sw.closed.Swap(true) {
+				continue
+			}
+			if s.sw.async {
+				s.sw.mu.Lock()
+				s.sw.cond.Broadcast()
+				s.sw.mu.Unlock()
+				s.sw.wg.Wait()
+			}
 		}
 	}
 	if l.closer != nil {
@@ -416,8 +511,36 @@ func (l *Logger) log(level Level, format string, args []any) {
 	// 构建日志消息
 	l.buildMessage(bufPtr, level, format, args)
 
-	// 写入并由写入器负责释放
-	l.out.writeBuffer(bufPtr)
+	// 分发到各个流
+	for _, s := range l.streams {
+		if level >= s.level {
+			s.sw.Write(*bufPtr)
+		}
+	}
+
+	// 释放临时缓冲区
+	*bufPtr = (*bufPtr)[:0]
+	bufferPool.Put(bufPtr)
+}
+
+// Flush flushes any buffered log messages.
+func (l *Logger) Flush() {
+	for _, s := range l.streams {
+		if s.sw != nil && s.sw.async {
+			s.sw.mu.Lock()
+			if len(*s.sw.active) > 0 {
+				s.sw.cond.Signal()
+			}
+			s.sw.mu.Unlock()
+		}
+	}
+}
+
+// Flush flushes the default logger.
+func Flush() {
+	if l := defaultLogger.Load(); l != nil {
+		l.Flush()
+	}
 }
 
 // 构建日志消息
@@ -456,13 +579,44 @@ func (l *Logger) buildMessage(buf *buffer, level Level, format string, args []an
 			buf.WriteByte(' ')
 			buf.WriteString(k)
 			buf.WriteByte('=')
-			fmt.Fprint(buf, v)
+			switch val := v.(type) {
+			case string:
+				buf.WriteString(val)
+			case int:
+				*buf = strconv.AppendInt(*buf, int64(val), 10)
+			case int64:
+				*buf = strconv.AppendInt(*buf, val, 10)
+			case bool:
+				*buf = strconv.AppendBool(*buf, val)
+			default:
+				fmt.Fprint(buf, v)
+			}
 		}
 	}
 
 	// 调用者信息
 	if l.caller {
-		if _, file, line, ok := runtime.Caller(3); ok {
+		// 动态确定 caller skip
+		// 我们尝试通过一次 Caller(4) 来跳过大部分框架层
+		// skip=3 是 log.Info -> Logger.log -> Logger.buildMessage -> runtime.Caller
+		// 如果是通过 log.Info 这种全局函数调用的，skip 应该是 4
+		skip := 3
+		_, file, line, ok := runtime.Caller(skip)
+		if ok {
+			// 如果发现还在 log.go 或 cor.go 中，再向上跳一层
+			if strings.HasSuffix(file, "log.go") || strings.HasSuffix(file, "cor.go") {
+				skip++
+				if _, f, l, ok2 := runtime.Caller(skip); ok2 {
+					file, line = f, l
+					// 再检查一次 cor.go (如果是 cor.Info -> log.Info -> ...)
+					if strings.HasSuffix(file, "cor.go") {
+						skip++
+						if _, f3, l3, ok3 := runtime.Caller(skip); ok3 {
+							file, line = f3, l3
+						}
+					}
+				}
+			}
 			buf.WriteString(" @")
 			buf.WriteString(filepath.Base(file))
 			buf.WriteByte(':')
@@ -500,29 +654,35 @@ func (l *Logger) formatMessage(buf *buffer, format string, args []any) {
 }
 
 func (l *Logger) formatSingle(buf *buffer, format string, arg string) {
-	// 寻找 %s
-	for i := 0; i < len(format)-1; i++ {
-		if format[i] == '%' && format[i+1] == 's' {
-			buf.WriteString(format[:i])
-			buf.WriteString(arg)
-			buf.WriteString(format[i+2:])
-			return
-		}
+	idx := strings.Index(format, "%s")
+	if idx == -1 {
+		fmt.Fprintf(buf, format, arg)
+		return
 	}
-	fmt.Fprintf(buf, format, arg)
+	// Check if there are other placeholders
+	if strings.Index(format[idx+2:], "%") != -1 {
+		fmt.Fprintf(buf, format, arg)
+		return
+	}
+	buf.WriteString(format[:idx])
+	buf.WriteString(arg)
+	buf.WriteString(format[idx+2:])
 }
 
 func (l *Logger) formatSingleInt(buf *buffer, format string, arg int64) {
-	// 寻找 %d
-	for i := 0; i < len(format)-1; i++ {
-		if format[i] == '%' && format[i+1] == 'd' {
-			buf.WriteString(format[:i])
-			*buf = strconv.AppendInt(*buf, arg, 10)
-			buf.WriteString(format[i+2:])
-			return
-		}
+	idx := strings.Index(format, "%d")
+	if idx == -1 {
+		fmt.Fprintf(buf, format, arg)
+		return
 	}
-	fmt.Fprintf(buf, format, arg)
+	// Check if there are other placeholders
+	if strings.Index(format[idx+2:], "%") != -1 {
+		fmt.Fprintf(buf, format, arg)
+		return
+	}
+	buf.WriteString(format[:idx])
+	*buf = strconv.AppendInt(*buf, arg, 10)
+	buf.WriteString(format[idx+2:])
 }
 
 func (l *Logger) Set(level Level) {
@@ -531,11 +691,11 @@ func (l *Logger) Set(level Level) {
 
 func (l *Logger) WithFields(fields Fields) *Logger {
 	newLogger := &Logger{
-		out:    l.out,
-		color:  l.color,
-		caller: l.caller,
-		closer: nil, // 子 Logger 不负责关闭主文件
-		fields: make(Fields, len(l.fields)+len(fields)),
+		streams: l.streams,
+		color:   l.color,
+		caller:  l.caller,
+		closer:  nil, // 子 Logger 不负责关闭主文件
+		fields:  make(Fields, len(l.fields)+len(fields)),
 	}
 	newLogger.level.Store(l.level.Load())
 	for k, v := range l.fields {
